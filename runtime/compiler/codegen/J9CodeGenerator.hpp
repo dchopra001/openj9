@@ -568,6 +568,16 @@ public:
     void setSupportsInlineStringLatin1Inflate() { _j9Flags.set(SupportsInlineStringLatin1Inflate); }
 
     /** \brief
+     *    Determines whether the code generator supports inlining of java/lang/StringLatin1.equals([B[B)Z
+     */
+    bool getSupportsInlineStringLatin1Equals() { return _j9Flags.testAny(SupportsInlineStringLatin1Equals); }
+
+    /** \brief
+     *    The code generator supports inlining of java/lang/StringLatin1.equals([B[B)Z
+     */
+    void setSupportsInlineStringLatin1Equals() { _j9Flags.set(SupportsInlineStringLatin1Equals); }
+
+    /** \brief
      *    Determines whether the code generator supports inlining of java/lang/StringUTF16.compress
      *
      *    For JDK8, this does nothing since StringUTF16 does not exist.
@@ -911,6 +921,7 @@ private:
         SupportsInlineIntegerCompareUnsigned      = 0x00200000,
         SupportsInlineLongCompareUnsigned         = 0x00400000,
         SupportsInlineStringUTF16Compress         = 0x00800000,
+        SupportsInlineStringLatin1Equals          = 0x01000000, /*! codegen inlining of Java StringLatin1.equals */
         // clang-format on
     };
 

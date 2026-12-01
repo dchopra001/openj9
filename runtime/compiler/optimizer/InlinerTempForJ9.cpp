@@ -5558,6 +5558,11 @@ bool TR_J9InlinerPolicy::suppressInliningRecognizedInitialCallee(TR_CallSite *ca
                 return true;
             }
             break;
+        case TR::java_lang_StringLatin1_equals:
+            if (cg->getSupportsInlineStringLatin1Equals()) {
+                return true;
+            }
+            break;
         case TR::java_lang_StringLatin1_inflate_BICII:
             if (cg->getSupportsInlineStringLatin1Inflate()) {
                 return true;
