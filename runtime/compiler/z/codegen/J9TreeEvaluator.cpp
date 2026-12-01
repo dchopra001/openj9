@@ -761,63 +761,23 @@ TR::Register *J9::Z::TreeEvaluator::inlineStringLatin1CompareToUTF16Values(TR::N
      */
     generateS390LabelInstruction(cg, TR::InstOpCode::label, node, gprFastPathLabel);
 
-    // char 0 — always present (lim >= 1)
-    generateRXInstruction(cg, TR::InstOpCode::LLGC, node, tempReg, generateS390MemoryReference(latin1ArrayReg, 0, cg));
-    generateRXInstruction(cg, TR::InstOpCode::LLGH, node, resultReg, generateS390MemoryReference(utf16ArrayReg, 0, cg));
-    generateRRInstruction(cg, TR::InstOpCode::SGR, node, tempReg, resultReg);
-    generateRIEInstruction(cg, TR::InstOpCode::CGIJ, node, tempReg, (int8_t)0, gprDiffLabel, TR::InstOpCode::COND_BNE);
-    generateRIEInstruction(cg, TR::InstOpCode::CGIJ, node, limReg, (int8_t)1, returnLenDiffLabel,
-        TR::InstOpCode::COND_BNH);
-
-    // char 1
-    generateRXInstruction(cg, TR::InstOpCode::LLGC, node, tempReg, generateS390MemoryReference(latin1ArrayReg, 1, cg));
-    generateRXInstruction(cg, TR::InstOpCode::LLGH, node, resultReg, generateS390MemoryReference(utf16ArrayReg, 2, cg));
-    generateRRInstruction(cg, TR::InstOpCode::SGR, node, tempReg, resultReg);
-    generateRIEInstruction(cg, TR::InstOpCode::CGIJ, node, tempReg, (int8_t)0, gprDiffLabel, TR::InstOpCode::COND_BNE);
-    generateRIEInstruction(cg, TR::InstOpCode::CGIJ, node, limReg, (int8_t)2, returnLenDiffLabel,
-        TR::InstOpCode::COND_BNH);
-
-    // char 2
-    generateRXInstruction(cg, TR::InstOpCode::LLGC, node, tempReg, generateS390MemoryReference(latin1ArrayReg, 2, cg));
-    generateRXInstruction(cg, TR::InstOpCode::LLGH, node, resultReg, generateS390MemoryReference(utf16ArrayReg, 4, cg));
-    generateRRInstruction(cg, TR::InstOpCode::SGR, node, tempReg, resultReg);
-    generateRIEInstruction(cg, TR::InstOpCode::CGIJ, node, tempReg, (int8_t)0, gprDiffLabel, TR::InstOpCode::COND_BNE);
-    generateRIEInstruction(cg, TR::InstOpCode::CGIJ, node, limReg, (int8_t)3, returnLenDiffLabel,
-        TR::InstOpCode::COND_BNH);
-
-    // char 3
-    generateRXInstruction(cg, TR::InstOpCode::LLGC, node, tempReg, generateS390MemoryReference(latin1ArrayReg, 3, cg));
-    generateRXInstruction(cg, TR::InstOpCode::LLGH, node, resultReg, generateS390MemoryReference(utf16ArrayReg, 6, cg));
-    generateRRInstruction(cg, TR::InstOpCode::SGR, node, tempReg, resultReg);
-    generateRIEInstruction(cg, TR::InstOpCode::CGIJ, node, tempReg, (int8_t)0, gprDiffLabel, TR::InstOpCode::COND_BNE);
-    generateRIEInstruction(cg, TR::InstOpCode::CGIJ, node, limReg, (int8_t)4, returnLenDiffLabel,
-        TR::InstOpCode::COND_BNH);
-
-    // char 4
-    generateRXInstruction(cg, TR::InstOpCode::LLGC, node, tempReg, generateS390MemoryReference(latin1ArrayReg, 4, cg));
-    generateRXInstruction(cg, TR::InstOpCode::LLGH, node, resultReg, generateS390MemoryReference(utf16ArrayReg, 8, cg));
-    generateRRInstruction(cg, TR::InstOpCode::SGR, node, tempReg, resultReg);
-    generateRIEInstruction(cg, TR::InstOpCode::CGIJ, node, tempReg, (int8_t)0, gprDiffLabel, TR::InstOpCode::COND_BNE);
-    generateRIEInstruction(cg, TR::InstOpCode::CGIJ, node, limReg, (int8_t)5, returnLenDiffLabel,
-        TR::InstOpCode::COND_BNH);
-
-    // char 5
-    generateRXInstruction(cg, TR::InstOpCode::LLGC, node, tempReg, generateS390MemoryReference(latin1ArrayReg, 5, cg));
-    generateRXInstruction(cg, TR::InstOpCode::LLGH, node, resultReg,
-        generateS390MemoryReference(utf16ArrayReg, 10, cg));
-    generateRRInstruction(cg, TR::InstOpCode::SGR, node, tempReg, resultReg);
-    generateRIEInstruction(cg, TR::InstOpCode::CGIJ, node, tempReg, (int8_t)0, gprDiffLabel, TR::InstOpCode::COND_BNE);
-    generateRIEInstruction(cg, TR::InstOpCode::CGIJ, node, limReg, (int8_t)6, returnLenDiffLabel,
-        TR::InstOpCode::COND_BNH);
-
-    // char 6 — last possible (lim <= 7, so lim==7 means indices 0..6)
-    generateRXInstruction(cg, TR::InstOpCode::LLGC, node, tempReg, generateS390MemoryReference(latin1ArrayReg, 6, cg));
-    generateRXInstruction(cg, TR::InstOpCode::LLGH, node, resultReg,
-        generateS390MemoryReference(utf16ArrayReg, 12, cg));
-    generateRRInstruction(cg, TR::InstOpCode::SGR, node, tempReg, resultReg);
-    generateRIEInstruction(cg, TR::InstOpCode::CGIJ, node, tempReg, (int8_t)0, gprDiffLabel, TR::InstOpCode::COND_BNE);
-    // lim must be 7 here (only value left); no CGIJ needed — fall through to returnLenDiffLabel
-    generateS390BranchInstruction(cg, TR::InstOpCode::BRC, TR::InstOpCode::COND_BRC, node, returnLenDiffLabel);
+    for (int i = 0; i <= 6; i++)
+    {
+        generateRXInstruction(cg, TR::InstOpCode::LLGC, node, tempReg, generateS390MemoryReference(latin1ArrayReg, i, cg));
+	generateRXInstruction(cg, TR::InstOpCode::LLGH, node, resultReg, generateS390MemoryReference(utf16ArrayReg, i * 2, cg));
+	generateRRInstruction(cg, TR::InstOpCode::SGR, node, tempReg, resultReg);
+	generateRIEInstruction(cg, TR::InstOpCode::CGIJ, node, tempReg, static_cast<int8_t>(0), gprDiffLabel, TR::InstOpCode::COND_BNE);
+	if (i != 6)
+	{
+	    generateRIEInstruction(cg, TR::InstOpCode::CGIJ, node, limReg, static_cast<int8_t>(i + 1), returnLenDiffLabel,
+                TR::InstOpCode::COND_BNH);
+	}
+	else
+	{
+            // lim must be 7 here (only value left); no CGIJ needed — fall through to returnLenDiffLabel
+            generateS390BranchInstruction(cg, TR::InstOpCode::BRC, TR::InstOpCode::COND_BRC, node, returnLenDiffLabel);
+	}
+    }
 
     // GPR difference found: tempReg already holds c1-c2
     generateS390LabelInstruction(cg, TR::InstOpCode::label, node, gprDiffLabel);
