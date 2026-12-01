@@ -104,6 +104,11 @@ void J9::Z::CodeGenerator::initialize()
         cg->setSupportsInlineStringLatin1Inflate();
     }
 
+    static bool disableStringLatin1Equals = feGetEnv("TR_DisableStringLatin1Equals") != NULL;
+    if (!disableStringLatin1Equals && cg->getSupportsVectorRegisters() && !TR::Compiler->om.canGenerateArraylets()) {
+        cg->setSupportsInlineStringLatin1Equals();
+    }
+
     // For IBM Java 8 ConcurrentLinkedQueue.poll and offer has been accelerated
     // using constrained transactional execution instructions.
     // If CTX feature is supported on processor, and JIT has not disabled it
@@ -3809,6 +3814,12 @@ bool J9::Z::CodeGenerator::inlineDirectCall(TR::Node *node, TR::Register *&resul
             }
             break;
         }
+        case TR::java_lang_StringLatin1_equals:
+            if (cg->getSupportsInlineStringLatin1Equals()) {
+                resultReg = TR::TreeEvaluator::inlineStringLatin1Equals(node, cg);
+                return resultReg != NULL;
+            }
+            break;
         case TR::java_lang_StringLatin1_inflate_BIBII:
             if (cg->getSupportsInlineStringLatin1Inflate() && !disableStringInflateByteToByte) {
 #if JAVA_SPEC_VERSION < 25

@@ -864,6 +864,203 @@ TR::Register *J9::Z::TreeEvaluator::pdclearSetSignEvaluator(TR::Node *node, TR::
 }
 
 /*
+ * This method inlines the Java API StringLatin1.equals(byte[] value, byte[] other):
+ *
+ *   @IntrinsicCandidate
+ *   public static boolean equals(byte[] value, byte[] other) {
+ *       if (value.length == other.length) {
+ *           for (int i = 0; i < value.length; i++) {
+ *               if (value[i] != other[i]) {
+ *                   return false;
+ *               }
+ *           }
+ *           return true;
+ *       }
+ *       return false;
+ *   }
+ *
+ */
+TR::Register *J9::Z::TreeEvaluator::inlineStringLatin1Equals(TR::Node *node, TR::CodeGenerator *cg)
+{
+    TR_ASSERT_FATAL(cg->getSupportsInlineStringLatin1Equals(),
+        "This evaluator should only be triggered when inlining StringLatin1.equals([B[B)Z is enabled!\n");
+
+    TR::Compilation *comp = cg->comp();
+    TR_J9VMBase *fej9 = (TR_J9VMBase *)(cg->fe());
+
+    TR::Node *valueNode = node->getChild(0);
+    TR::Node *otherNode = node->getChild(1);
+
+    TR::Register *valueReg = cg->gprClobberEvaluate(valueNode);
+    TR::Register *otherReg = cg->gprClobberEvaluate(otherNode);
+
+    TR::Register *lenReg = cg->allocateRegister();
+    TR::Register *lastReg = cg->allocateRegister();
+    TR::Register *idxReg = cg->allocateRegister();
+    TR::Register *resultReg = cg->allocateRegister();
+    TR::Register *vValueReg = cg->allocateRegister(TR_VRF);
+    TR::Register *vOtherReg = cg->allocateRegister(TR_VRF);
+    TR::Register *vCmpReg = cg->allocateRegister(TR_VRF);
+
+    // Explicit null checks
+    TR::LabelSymbol *nullCheckSnippetLabel = generateLabelSymbol(cg);
+    TR::SymbolReference *nullCheckSymRef
+        = comp->getSymRefTab()->findOrCreateNullCheckSymbolRef(comp->getMethodSymbol());
+    cg->addSnippet(
+        new (cg->trHeapMemory()) TR::S390HelperCallSnippet(cg, node, nullCheckSnippetLabel, nullCheckSymRef));
+
+    TR::Register *arrayRegs[2] = { valueReg, otherReg };
+    for (int32_t i = 0; i < 2; i++) {
+        generateRRInstruction(cg, TR::InstOpCode::getLoadTestRegOpCode(), node, arrayRegs[i], arrayRegs[i]);
+        TR::Instruction *nullBranch = generateS390BranchInstruction(cg, TR::InstOpCode::BRC, TR::InstOpCode::COND_BE,
+            node, nullCheckSnippetLabel);
+        nullBranch->setExceptBranchOp();
+        nullBranch->setNeedsGCMap(0x0000FFFF);
+    }
+
+    // Load both lengths. We assume that Arraylets are not supported by this inlining.
+    int32_t sizeOffset = fej9->getOffsetOfContiguousArraySizeField();
+    generateRXInstruction(cg, TR::InstOpCode::LLGF, node, lenReg,
+        generateS390MemoryReference(valueReg, sizeOffset, cg));
+    generateRXInstruction(cg, TR::InstOpCode::LLGF, node, lastReg,
+        generateS390MemoryReference(otherReg, sizeOffset, cg));
+
+    // Offset to be added to the array pointer to get to the data elements
+    int32_t offsetToDataElements = TR::Compiler->om.contiguousArrayHeaderSizeInBytes();
+#ifdef J9VM_GC_SPARSE_HEAP_ALLOCATION
+    if (TR::Compiler->om.isOffHeapAllocationEnabled()) {
+        generateRXInstruction(cg, TR::InstOpCode::getLoadOpCode(), node, valueReg,
+            generateS390MemoryReference(valueReg, fej9->getOffsetOfContiguousDataAddrField(), cg));
+        generateRXInstruction(cg, TR::InstOpCode::getLoadOpCode(), node, otherReg,
+            generateS390MemoryReference(otherReg, fej9->getOffsetOfContiguousDataAddrField(), cg));
+
+        // The data address was loaded from the array header so no offset is needed
+        offsetToDataElements = 0;
+    }
+#endif /* J9VM_GC_SPARSE_HEAP_ALLOCATION */
+
+    TR::LabelSymbol *cFlowRegionStart = generateLabelSymbol(cg);
+    TR::LabelSymbol *cFlowRegionEnd = generateLabelSymbol(cg);
+    TR::LabelSymbol *trueLabel = generateLabelSymbol(cg);
+    TR::LabelSymbol *smallLabel = generateLabelSymbol(cg);
+    TR::LabelSymbol *loopLabel = generateLabelSymbol(cg);
+    TR::LabelSymbol *postLoopLabel = generateLabelSymbol(cg);
+    TR::LabelSymbol *tailLabel = generateLabelSymbol(cg);
+
+    // Result defaults to false
+    generateRIInstruction(cg, TR::InstOpCode::LHI, node, resultReg, 0);
+
+    generateS390LabelInstruction(cg, TR::InstOpCode::label, node, cFlowRegionStart);
+    cFlowRegionStart->setStartInternalControlFlow();
+
+    // Some short circuit cases
+    // Different lengths means not equal
+    generateS390CompareAndBranchInstruction(cg, TR::InstOpCode::CLR, node, lenReg, lastReg, TR::InstOpCode::COND_BNE,
+        cFlowRegionEnd, false, false);
+    // Same array means equal
+    generateS390CompareAndBranchInstruction(cg, TR::InstOpCode::CLGR, node, valueReg, otherReg,
+        TR::InstOpCode::COND_BE, trueLabel, false, false);
+    // Empty arrays means equal
+    generateS390CompareAndBranchInstruction(cg, TR::InstOpCode::C, node, lenReg, 0, TR::InstOpCode::COND_BE, trueLabel,
+        false, false);
+
+    // Fewer than 16 bytes: single VLL
+    generateS390CompareAndBranchInstruction(cg, TR::InstOpCode::C, node, lenReg, 16, TR::InstOpCode::COND_BL,
+        smallLabel, false, false);
+
+    // lastReg = start of the final (overlapping) 16 byte chunk, lenReg = last start index of the 32 byte loop
+    generateRRInstruction(cg, TR::InstOpCode::LGR, node, lastReg, lenReg);
+    generateRIInstruction(cg, TR::InstOpCode::AGHI, node, lastReg, -16);
+    generateRIInstruction(cg, TR::InstOpCode::AGHI, node, lenReg, -32);
+    generateRRInstruction(cg, TR::InstOpCode::XGR, node, idxReg, idxReg);
+
+    // Fewer than 32 bytes: skip the loop
+    generateS390CompareAndBranchInstruction(cg, TR::InstOpCode::CGR, node, idxReg, lenReg, TR::InstOpCode::COND_BH,
+        postLoopLabel, false, false);
+
+    // Main loop: two 16 byte chunks per iteration
+    generateS390LabelInstruction(cg, TR::InstOpCode::label, node, loopLabel);
+    for (int32_t chunk = 0; chunk < 2; chunk++) {
+        generateVRXInstruction(cg, TR::InstOpCode::VL, node, vValueReg,
+            generateS390MemoryReference(valueReg, idxReg, offsetToDataElements + chunk * 16, cg));
+        generateVRXInstruction(cg, TR::InstOpCode::VL, node, vOtherReg,
+            generateS390MemoryReference(otherReg, idxReg, offsetToDataElements + chunk * 16, cg));
+        generateVRRbInstruction(cg, TR::InstOpCode::VCEQ, node, vCmpReg, vValueReg, vOtherReg, 1 ,
+            0);
+        generateS390BranchInstruction(cg, TR::InstOpCode::BRC, TR::InstOpCode::COND_BNE, node, cFlowRegionEnd);
+    }
+    generateRIInstruction(cg, TR::InstOpCode::AGHI, node, idxReg, 32);
+    generateS390CompareAndBranchInstruction(cg, TR::InstOpCode::CGR, node, idxReg, lenReg, TR::InstOpCode::COND_BNH,
+        loopLabel, false, false);
+
+    // More than 16 bytes left: compare one more chunk at idx
+    generateS390LabelInstruction(cg, TR::InstOpCode::label, node, postLoopLabel);
+    generateS390CompareAndBranchInstruction(cg, TR::InstOpCode::CGR, node, idxReg, lastReg, TR::InstOpCode::COND_BNL,
+        tailLabel, false, false);
+    generateVRXInstruction(cg, TR::InstOpCode::VL, node, vValueReg,
+        generateS390MemoryReference(valueReg, idxReg, offsetToDataElements, cg));
+    generateVRXInstruction(cg, TR::InstOpCode::VL, node, vOtherReg,
+        generateS390MemoryReference(otherReg, idxReg, offsetToDataElements, cg));
+    generateVRRbInstruction(cg, TR::InstOpCode::VCEQ, node, vCmpReg, vValueReg, vOtherReg, 1,
+        0);
+    generateS390BranchInstruction(cg, TR::InstOpCode::BRC, TR::InstOpCode::COND_BNE, node, cFlowRegionEnd);
+
+    // Final 16 bytes (overlaps with bytes already compared)
+    generateS390LabelInstruction(cg, TR::InstOpCode::label, node, tailLabel);
+    generateVRXInstruction(cg, TR::InstOpCode::VL, node, vValueReg,
+        generateS390MemoryReference(valueReg, lastReg, offsetToDataElements, cg));
+    generateVRXInstruction(cg, TR::InstOpCode::VL, node, vOtherReg,
+        generateS390MemoryReference(otherReg, lastReg, offsetToDataElements, cg));
+    generateVRRbInstruction(cg, TR::InstOpCode::VCEQ, node, vCmpReg, vValueReg, vOtherReg, 1,
+        0);
+    generateS390BranchInstruction(cg, TR::InstOpCode::BRC, TR::InstOpCode::COND_BNE, node, cFlowRegionEnd);
+    generateS390BranchInstruction(cg, TR::InstOpCode::BRC, TR::InstOpCode::COND_BRC, node, trueLabel);
+
+    // 1 to 15 bytes
+    generateS390LabelInstruction(cg, TR::InstOpCode::label, node, smallLabel);
+    generateRIInstruction(cg, TR::InstOpCode::AHI, node, lenReg, -1);
+    generateVRSbInstruction(cg, TR::InstOpCode::VLL, node, vValueReg, lenReg,
+        generateS390MemoryReference(valueReg, offsetToDataElements, cg));
+    generateVRSbInstruction(cg, TR::InstOpCode::VLL, node, vOtherReg, lenReg,
+        generateS390MemoryReference(otherReg, offsetToDataElements, cg));
+    generateVRRbInstruction(cg, TR::InstOpCode::VCEQ, node, vCmpReg, vValueReg, vOtherReg, 1,
+        0);
+    generateS390BranchInstruction(cg, TR::InstOpCode::BRC, TR::InstOpCode::COND_BNE, node, cFlowRegionEnd);
+
+    generateS390LabelInstruction(cg, TR::InstOpCode::label, node, trueLabel);
+    generateRIInstruction(cg, TR::InstOpCode::LHI, node, resultReg, 1);
+
+    TR::RegisterDependencyConditions *dependencies = new (cg->trHeapMemory()) TR::RegisterDependencyConditions(0, 9, cg);
+    dependencies->addPostCondition(valueReg, TR::RealRegister::AssignAny);
+    dependencies->addPostCondition(otherReg, TR::RealRegister::AssignAny);
+    dependencies->addPostCondition(lenReg, TR::RealRegister::AssignAny);
+    dependencies->addPostCondition(lastReg, TR::RealRegister::AssignAny);
+    dependencies->addPostCondition(idxReg, TR::RealRegister::AssignAny);
+    dependencies->addPostCondition(resultReg, TR::RealRegister::AssignAny);
+    dependencies->addPostCondition(vValueReg, TR::RealRegister::AssignAny);
+    dependencies->addPostCondition(vOtherReg, TR::RealRegister::AssignAny);
+    dependencies->addPostCondition(vCmpReg, TR::RealRegister::AssignAny);
+
+    generateS390LabelInstruction(cg, TR::InstOpCode::label, node, cFlowRegionEnd, dependencies);
+    cFlowRegionEnd->setEndInternalControlFlow();
+
+    cg->decReferenceCount(valueNode);
+    cg->decReferenceCount(otherNode);
+
+    cg->stopUsingRegister(valueReg);
+    cg->stopUsingRegister(otherReg);
+    cg->stopUsingRegister(lenReg);
+    cg->stopUsingRegister(lastReg);
+    cg->stopUsingRegister(idxReg);
+    cg->stopUsingRegister(vValueReg);
+    cg->stopUsingRegister(vOtherReg);
+    cg->stopUsingRegister(vCmpReg);
+
+    node->setRegister(resultReg);
+    return resultReg;
+}
+
+/*
  * This method inlines the Java APIs StringCoding.hasNegatives(byte[] src, int off, int len) and
  * StringCoding.countPositives(byte[] src, int off, int len) using SIMD instructions. StringCoding.hasNegatives is
  * available on Java 11, 17 and 21. It looks like below on all platforms:
