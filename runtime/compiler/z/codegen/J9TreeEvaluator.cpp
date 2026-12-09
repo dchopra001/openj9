@@ -898,9 +898,14 @@ TR::Register *J9::Z::TreeEvaluator::inlineStringLatin1Equals(TR::Node *node, TR:
     TR::Register *lastReg = cg->allocateRegister();
     TR::Register *idxReg = cg->allocateRegister();
     TR::Register *resultReg = cg->allocateRegister();
-    TR::Register *vValueReg = cg->allocateRegister(TR_VRF);
-    TR::Register *vOtherReg = cg->allocateRegister(TR_VRF);
-    TR::Register *vCmpReg = cg->allocateRegister(TR_VRF);
+    // vValueRegs[i] holds a chunk of value[], vOtherRegs[i] holds the matching chunk of other[]. The XOR of the two
+    // is written back to vValueRegs[i] so that a whole block can be tested with a single branch.
+    TR::Register *vValueRegs[4];
+    TR::Register *vOtherRegs[4];
+    for (int32_t i = 0; i < 4; i++) {
+        vValueRegs[i] = cg->allocateRegister(TR_VRF);
+        vOtherRegs[i] = cg->allocateRegister(TR_VRF);
+    }
 
     // Explicit null checks
     TR::LabelSymbol *nullCheckSnippetLabel = generateLabelSymbol(cg);
@@ -943,9 +948,39 @@ TR::Register *J9::Z::TreeEvaluator::inlineStringLatin1Equals(TR::Node *node, TR:
     TR::LabelSymbol *cFlowRegionEnd = generateLabelSymbol(cg);
     TR::LabelSymbol *trueLabel = generateLabelSymbol(cg);
     TR::LabelSymbol *smallLabel = generateLabelSymbol(cg);
+    TR::LabelSymbol *mediumLabel = generateLabelSymbol(cg);
+    TR::LabelSymbol *largeLabel = generateLabelSymbol(cg);
     TR::LabelSymbol *loopLabel = generateLabelSymbol(cg);
-    TR::LabelSymbol *postLoopLabel = generateLabelSymbol(cg);
-    TR::LabelSymbol *tailLabel = generateLabelSymbol(cg);
+
+    // Loads 16 bytes of value[] and other[] at (index + disp) into vValueRegs[i] and vOtherRegs[i]. A NULL index
+    // means the chunk is addressed relative to the start of the data elements.
+    auto loadChunk = [&](int32_t i, TR::Register *index, int32_t disp) {
+        TR::MemoryReference *valueMR = index != NULL
+            ? generateS390MemoryReference(valueReg, index, offsetToDataElements + disp, cg)
+            : generateS390MemoryReference(valueReg, offsetToDataElements + disp, cg);
+        TR::MemoryReference *otherMR = index != NULL
+            ? generateS390MemoryReference(otherReg, index, offsetToDataElements + disp, cg)
+            : generateS390MemoryReference(otherReg, offsetToDataElements + disp, cg);
+        generateVRXInstruction(cg, TR::InstOpCode::VL, node, vValueRegs[i], valueMR);
+        generateVRXInstruction(cg, TR::InstOpCode::VL, node, vOtherRegs[i], otherMR);
+    };
+
+    // Reduces the first numChunks loaded chunk pairs to a single vector that is zero only if every pair matched, then
+    // branches to the end of the sequence (result stays false) if it is not. VTM with the same register as value and
+    // mask gives CC0 when the register is zero and CC3 otherwise.
+    auto testChunks = [&](int32_t numChunks) {
+        for (int32_t i = 0; i < numChunks; i++)
+            generateVRRcInstruction(cg, TR::InstOpCode::VX, node, vValueRegs[i], vValueRegs[i], vOtherRegs[i], 0);
+        if (numChunks == 4) {
+            generateVRRcInstruction(cg, TR::InstOpCode::VO, node, vValueRegs[0], vValueRegs[0], vValueRegs[1], 0);
+            generateVRRcInstruction(cg, TR::InstOpCode::VO, node, vValueRegs[2], vValueRegs[2], vValueRegs[3], 0);
+            generateVRRcInstruction(cg, TR::InstOpCode::VO, node, vValueRegs[0], vValueRegs[0], vValueRegs[2], 0);
+        } else if (numChunks == 2) {
+            generateVRRcInstruction(cg, TR::InstOpCode::VO, node, vValueRegs[0], vValueRegs[0], vValueRegs[1], 0);
+        }
+        generateVRRaInstruction(cg, TR::InstOpCode::VTM, node, vValueRegs[0], vValueRegs[0], 0, 0, 0);
+        generateS390BranchInstruction(cg, TR::InstOpCode::BRC, TR::InstOpCode::COND_BNE, node, cFlowRegionEnd);
+    };
 
     // Result defaults to false
     generateRIInstruction(cg, TR::InstOpCode::LHI, node, resultReg, 0);
@@ -968,78 +1003,77 @@ TR::Register *J9::Z::TreeEvaluator::inlineStringLatin1Equals(TR::Node *node, TR:
     generateS390CompareAndBranchInstruction(cg, TR::InstOpCode::C, node, lenReg, 16, TR::InstOpCode::COND_BL,
         smallLabel, false, false);
 
-    // lastReg = start of the final (overlapping) 16 byte chunk, lenReg = last start index of the 32 byte loop
+    // More than 64 bytes: 64 byte loop
+    generateS390CompareAndBranchInstruction(cg, TR::InstOpCode::C, node, lenReg, 64, TR::InstOpCode::COND_BH,
+        largeLabel, false, false);
+
+    // 33 to 64 bytes: four 16 byte chunks, the last two overlapping the first two when len < 64
+    generateS390CompareAndBranchInstruction(cg, TR::InstOpCode::C, node, lenReg, 32, TR::InstOpCode::COND_BH,
+        mediumLabel, false, false);
+
+    // 16 to 32 bytes: the first and the last 16 bytes, which overlap when len < 32
     generateRRInstruction(cg, TR::InstOpCode::LGR, node, lastReg, lenReg);
     generateRIInstruction(cg, TR::InstOpCode::AGHI, node, lastReg, -16);
-    generateRIInstruction(cg, TR::InstOpCode::AGHI, node, lenReg, -32);
+    loadChunk(0, NULL, 0);
+    loadChunk(1, lastReg, 0);
+    testChunks(2);
+    generateS390BranchInstruction(cg, TR::InstOpCode::BRC, TR::InstOpCode::COND_BRC, node, trueLabel);
+
+    generateS390LabelInstruction(cg, TR::InstOpCode::label, node, mediumLabel);
+    generateRRInstruction(cg, TR::InstOpCode::LGR, node, lastReg, lenReg);
+    generateRIInstruction(cg, TR::InstOpCode::AGHI, node, lastReg, -32);
+    loadChunk(0, NULL, 0);
+    loadChunk(1, NULL, 16);
+    loadChunk(2, lastReg, 0);
+    loadChunk(3, lastReg, 16);
+    testChunks(4);
+    generateS390BranchInstruction(cg, TR::InstOpCode::BRC, TR::InstOpCode::COND_BRC, node, trueLabel);
+
+    // More than 64 bytes. lenReg = start of the final (overlapping) 64 byte block, which is also the loop limit.
+    generateS390LabelInstruction(cg, TR::InstOpCode::label, node, largeLabel);
+    generateRIInstruction(cg, TR::InstOpCode::AGHI, node, lenReg, -64);
     generateRRInstruction(cg, TR::InstOpCode::XGR, node, idxReg, idxReg);
 
-    // Fewer than 32 bytes: skip the loop
-    generateS390CompareAndBranchInstruction(cg, TR::InstOpCode::CGR, node, idxReg, lenReg, TR::InstOpCode::COND_BH,
-        postLoopLabel, false, false);
-
-    // Main loop: two 16 byte chunks per iteration
+    // Main loop: 64 bytes per iteration with a single branch on the combined result. lenReg is at least 1 here, so
+    // the first block at idx 0 is always in bounds.
     generateS390LabelInstruction(cg, TR::InstOpCode::label, node, loopLabel);
-    for (int32_t chunk = 0; chunk < 2; chunk++) {
-        generateVRXInstruction(cg, TR::InstOpCode::VL, node, vValueReg,
-            generateS390MemoryReference(valueReg, idxReg, offsetToDataElements + chunk * 16, cg));
-        generateVRXInstruction(cg, TR::InstOpCode::VL, node, vOtherReg,
-            generateS390MemoryReference(otherReg, idxReg, offsetToDataElements + chunk * 16, cg));
-        generateVRRbInstruction(cg, TR::InstOpCode::VCEQ, node, vCmpReg, vValueReg, vOtherReg, 1 ,
-            0);
-        generateS390BranchInstruction(cg, TR::InstOpCode::BRC, TR::InstOpCode::COND_BNE, node, cFlowRegionEnd);
-    }
-    generateRIInstruction(cg, TR::InstOpCode::AGHI, node, idxReg, 32);
-    generateS390CompareAndBranchInstruction(cg, TR::InstOpCode::CGR, node, idxReg, lenReg, TR::InstOpCode::COND_BNH,
+    for (int32_t i = 0; i < 4; i++)
+        loadChunk(i, idxReg, i * 16);
+    testChunks(4);
+    generateRIInstruction(cg, TR::InstOpCode::AGHI, node, idxReg, 64);
+    generateS390CompareAndBranchInstruction(cg, TR::InstOpCode::CGR, node, idxReg, lenReg, TR::InstOpCode::COND_BL,
         loopLabel, false, false);
 
-    // More than 16 bytes left: compare one more chunk at idx
-    generateS390LabelInstruction(cg, TR::InstOpCode::label, node, postLoopLabel);
-    generateS390CompareAndBranchInstruction(cg, TR::InstOpCode::CGR, node, idxReg, lastReg, TR::InstOpCode::COND_BNL,
-        tailLabel, false, false);
-    generateVRXInstruction(cg, TR::InstOpCode::VL, node, vValueReg,
-        generateS390MemoryReference(valueReg, idxReg, offsetToDataElements, cg));
-    generateVRXInstruction(cg, TR::InstOpCode::VL, node, vOtherReg,
-        generateS390MemoryReference(otherReg, idxReg, offsetToDataElements, cg));
-    generateVRRbInstruction(cg, TR::InstOpCode::VCEQ, node, vCmpReg, vValueReg, vOtherReg, 1,
-        0);
-    generateS390BranchInstruction(cg, TR::InstOpCode::BRC, TR::InstOpCode::COND_BNE, node, cFlowRegionEnd);
-
-    // Final 16 bytes (overlaps with bytes already compared)
-    generateS390LabelInstruction(cg, TR::InstOpCode::label, node, tailLabel);
-    generateVRXInstruction(cg, TR::InstOpCode::VL, node, vValueReg,
-        generateS390MemoryReference(valueReg, lastReg, offsetToDataElements, cg));
-    generateVRXInstruction(cg, TR::InstOpCode::VL, node, vOtherReg,
-        generateS390MemoryReference(otherReg, lastReg, offsetToDataElements, cg));
-    generateVRRbInstruction(cg, TR::InstOpCode::VCEQ, node, vCmpReg, vValueReg, vOtherReg, 1,
-        0);
-    generateS390BranchInstruction(cg, TR::InstOpCode::BRC, TR::InstOpCode::COND_BNE, node, cFlowRegionEnd);
+    // Final 64 bytes (overlaps with bytes already compared)
+    for (int32_t i = 0; i < 4; i++)
+        loadChunk(i, lenReg, i * 16);
+    testChunks(4);
     generateS390BranchInstruction(cg, TR::InstOpCode::BRC, TR::InstOpCode::COND_BRC, node, trueLabel);
 
     // 1 to 15 bytes
     generateS390LabelInstruction(cg, TR::InstOpCode::label, node, smallLabel);
     generateRIInstruction(cg, TR::InstOpCode::AHI, node, lenReg, -1);
-    generateVRSbInstruction(cg, TR::InstOpCode::VLL, node, vValueReg, lenReg,
+    generateVRSbInstruction(cg, TR::InstOpCode::VLL, node, vValueRegs[0], lenReg,
         generateS390MemoryReference(valueReg, offsetToDataElements, cg));
-    generateVRSbInstruction(cg, TR::InstOpCode::VLL, node, vOtherReg, lenReg,
+    generateVRSbInstruction(cg, TR::InstOpCode::VLL, node, vOtherRegs[0], lenReg,
         generateS390MemoryReference(otherReg, offsetToDataElements, cg));
-    generateVRRbInstruction(cg, TR::InstOpCode::VCEQ, node, vCmpReg, vValueReg, vOtherReg, 1,
-        0);
+    generateVRRbInstruction(cg, TR::InstOpCode::VCEQ, node, vValueRegs[1], vValueRegs[0], vOtherRegs[0], 1, 0);
     generateS390BranchInstruction(cg, TR::InstOpCode::BRC, TR::InstOpCode::COND_BNE, node, cFlowRegionEnd);
 
     generateS390LabelInstruction(cg, TR::InstOpCode::label, node, trueLabel);
     generateRIInstruction(cg, TR::InstOpCode::LHI, node, resultReg, 1);
 
-    TR::RegisterDependencyConditions *dependencies = new (cg->trHeapMemory()) TR::RegisterDependencyConditions(0, 9, cg);
+    TR::RegisterDependencyConditions *dependencies = new (cg->trHeapMemory()) TR::RegisterDependencyConditions(0, 14, cg);
     dependencies->addPostCondition(valueReg, TR::RealRegister::AssignAny);
     dependencies->addPostCondition(otherReg, TR::RealRegister::AssignAny);
     dependencies->addPostCondition(lenReg, TR::RealRegister::AssignAny);
     dependencies->addPostCondition(lastReg, TR::RealRegister::AssignAny);
     dependencies->addPostCondition(idxReg, TR::RealRegister::AssignAny);
     dependencies->addPostCondition(resultReg, TR::RealRegister::AssignAny);
-    dependencies->addPostCondition(vValueReg, TR::RealRegister::AssignAny);
-    dependencies->addPostCondition(vOtherReg, TR::RealRegister::AssignAny);
-    dependencies->addPostCondition(vCmpReg, TR::RealRegister::AssignAny);
+    for (int32_t i = 0; i < 4; i++) {
+        dependencies->addPostCondition(vValueRegs[i], TR::RealRegister::AssignAny);
+        dependencies->addPostCondition(vOtherRegs[i], TR::RealRegister::AssignAny);
+    }
 
     generateS390LabelInstruction(cg, TR::InstOpCode::label, node, cFlowRegionEnd, dependencies);
     cFlowRegionEnd->setEndInternalControlFlow();
@@ -1052,9 +1086,10 @@ TR::Register *J9::Z::TreeEvaluator::inlineStringLatin1Equals(TR::Node *node, TR:
     cg->stopUsingRegister(lenReg);
     cg->stopUsingRegister(lastReg);
     cg->stopUsingRegister(idxReg);
-    cg->stopUsingRegister(vValueReg);
-    cg->stopUsingRegister(vOtherReg);
-    cg->stopUsingRegister(vCmpReg);
+    for (int32_t i = 0; i < 4; i++) {
+        cg->stopUsingRegister(vValueRegs[i]);
+        cg->stopUsingRegister(vOtherRegs[i]);
+    }
 
     node->setRegister(resultReg);
     return resultReg;
