@@ -967,7 +967,8 @@ TR::Register *J9::Z::TreeEvaluator::inlineStringLatin1Equals(TR::Node *node, TR:
 
     // Reduces the first numChunks loaded chunk pairs to a single vector that is zero only if every pair matched, then
     // branches to the end of the sequence (result stays false) if it is not. VTM with the same register as value and
-    // mask gives CC0 when the register is zero and CC3 otherwise.
+    // mask gives CC0 when the register is zero and CC3 otherwise. COND_BNE does not include CC3, so branch on
+    // "not CC0" (mask 0x7) instead.
     auto testChunks = [&](int32_t numChunks) {
         for (int32_t i = 0; i < numChunks; i++)
             generateVRRcInstruction(cg, TR::InstOpCode::VX, node, vValueRegs[i], vValueRegs[i], vOtherRegs[i], 0);
@@ -979,7 +980,7 @@ TR::Register *J9::Z::TreeEvaluator::inlineStringLatin1Equals(TR::Node *node, TR:
             generateVRRcInstruction(cg, TR::InstOpCode::VO, node, vValueRegs[0], vValueRegs[0], vValueRegs[1], 0);
         }
         generateVRRaInstruction(cg, TR::InstOpCode::VTM, node, vValueRegs[0], vValueRegs[0], 0, 0, 0);
-        generateS390BranchInstruction(cg, TR::InstOpCode::BRC, TR::InstOpCode::COND_BNE, node, cFlowRegionEnd);
+        generateS390BranchInstruction(cg, TR::InstOpCode::BRC, TR::InstOpCode::COND_MASK7, node, cFlowRegionEnd);
     };
 
     // Result defaults to false
